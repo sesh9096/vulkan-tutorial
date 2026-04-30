@@ -15,11 +15,11 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../cmake")
 
 find_package(glfw3 REQUIRED)
-find_package(glm REQUIRED)
+# find_package(glm REQUIRED)
 find_package(Vulkan 1.4.335 REQUIRED)
-find_package(tinyobjloader REQUIRED)
-find_package(tinygltf REQUIRED)
-find_package(KTX REQUIRED)
+# find_package(tinyobjloader REQUIRED)
+# find_package(tinygltf REQUIRED)
+# find_package(KTX REQUIRED)
 
 # Set up Vulkan C++ module only if enabled
 if(ENABLE_CPP20_MODULE)
@@ -69,8 +69,8 @@ else()
   )
 endif()
 
-find_package(stb REQUIRED)
-set(STB_INCLUDEDIR ${stb_INCLUDE_DIRS})
+# find_package(stb REQUIRED)
+# set(STB_INCLUDEDIR ${stb_INCLUDE_DIRS})
 
 find_program(SLANGC_EXECUTABLE slangc HINTS $ENV{VULKAN_SDK}/bin REQUIRED)
 
@@ -115,5 +115,5 @@ add_dependencies(${TEMPLATE_NAME} ${SHADER_TARGET})
 
 # Assets
 set (ASSET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../assets/")
-file (COPY ${ASSET_DIR}/viking_room.obj DESTINATION ${TEMPLATE_DIR}/models)
-file (COPY ${ASSET_DIR}/viking_room.png DESTINATION ${TEMPLATE_DIR}/textures)
+# file (COPY ${ASSET_DIR}/viking_room.obj DESTINATION ${TEMPLATE_DIR}/models)
+# file (COPY ${ASSET_DIR}/viking_room.png DESTINATION ${TEMPLATE_DIR}/textures)
