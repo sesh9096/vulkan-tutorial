@@ -11,6 +11,7 @@ import vulkan_hpp;
 #include <stdexcept>
 #include <limits>
 #include <algorithm>
+#include <fstream>
 
 constexpr uint32_t WIDTH  = 800;
 constexpr uint32_t HEIGHT = 600;
@@ -48,6 +49,8 @@ class HelloTriangleApplication {
 	vk::SurfaceFormatKHR swapChainSurfaceFormat;
 	vk::Extent2D swapChainExtent;
 	std::vector<vk::raii::ImageView> swapChainImageViews;
+	vk::raii::PipelineLayout pipelineLayout = nullptr;
+	vk::raii::Pipeline graphicsPipeline = nullptr;
 
 	std::vector<const char*> requiredDeviceExtension = {vk::KHRSwapchainExtensionName};
 
@@ -70,6 +73,7 @@ class HelloTriangleApplication {
 		createLogicalDevice();
 		createSwapChain();
 		createImageViews();
+		createGraphicsPipeline();
 	}
 	void createInstance() {
 		constexpr vk::ApplicationInfo appInfo{
@@ -180,8 +184,9 @@ class HelloTriangleApplication {
 		// Check if the physicalDevice supports the required features (dynamic rendering and extended dynamic state)
 		auto features =
 			physicalDevice
-			.template getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
-		bool supportsRequiredFeatures = features.template get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
+			.template getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
+		bool supportsRequiredFeatures = features.template get<vk::PhysicalDeviceVulkan11Features>().shaderDrawParameters &&
+			features.template get<vk::PhysicalDeviceVulkan13Features>().dynamicRendering &&
 			features.template get<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>().extendedDynamicState;
 
 		// std::cerr << supportsVulkan1_2 << supportsGraphics << supportsAllRequiredExtensions << supportsRequiredFeatures << std::endl;
@@ -215,8 +220,9 @@ class HelloTriangleApplication {
 		}
 
 		// Create a chain of feature structures
-		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT> featureChain = {
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT> featureChain = {
 			{},                               // vk::PhysicalDeviceFeatures2 (empty for now)
+			{.shaderDrawParameters = true},   // vk::PhysicalDeviceVulkan11Features
 			{.dynamicRendering = true },      // Enable dynamic rendering from Vulkan 1.3
 			{.extendedDynamicState = true }   // Enable extended dynamic state from the extension
 		};
@@ -306,6 +312,82 @@ class HelloTriangleApplication {
 				imageViewCreateInfo.image = image;
 				swapChainImageViews.emplace_back(device, imageViewCreateInfo);
 			}
+	}
+	static std::vector<char> readFile(const std::string& filename) {
+		std::ifstream file(filename, std::ios::ate | std::ios::binary);
+		if (!file.is_open()) {
+			throw std::runtime_error("failed to open file!");
+		}
+		std::vector<char> buffer(file.tellg());
+
+		file.seekg(0, std::ios::beg);
+		file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+
+		file.close();
+
+		return buffer;
+	}
+	[[nodiscard]] vk::raii::ShaderModule createShaderModule(const std::vector<char>& code) const {
+		vk::ShaderModuleCreateInfo createInfo{ .codeSize = code.size() * sizeof(char), .pCode = reinterpret_cast<const uint32_t*>(code.data()) };
+		vk::raii::ShaderModule shaderModule{ device, createInfo };
+		return shaderModule;
+	}
+	std::string execDir() {
+		char buf[PATH_MAX];
+		readlink("/proc/self/exe", buf, PATH_MAX);
+		char* c = strrchr(buf, '/');
+		*(c + 1) = 0;
+		return std::string(buf);
+	}
+	void createGraphicsPipeline() {
+		vk::raii::ShaderModule shaderModule = createShaderModule(readFile(execDir() + "shaders/slang.spv"));
+		vk::PipelineShaderStageCreateInfo vertShaderStageInfo{ .stage = vk::ShaderStageFlagBits::eVertex, .module = shaderModule, .pName = "vertMain" };
+		vk::PipelineShaderStageCreateInfo fragShaderStageInfo{ .stage = vk::ShaderStageFlagBits::eFragment, .module = shaderModule, .pName = "fragMain" };
+		vk::PipelineShaderStageCreateInfo shaderStages[] = {vertShaderStageInfo, fragShaderStageInfo};
+
+		std::vector<vk::DynamicState> dynamicStates = {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+		vk::PipelineDynamicStateCreateInfo dynamicState{.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data()};
+		vk::PipelineVertexInputStateCreateInfo vertexInputInfo;
+		vk::PipelineInputAssemblyStateCreateInfo inputAssembly{.topology = vk::PrimitiveTopology::eTriangleList};
+		vk::PipelineViewportStateCreateInfo      viewportState{.viewportCount = 1, .scissorCount = 1};
+		vk::Viewport viewport{0.0f, 0.0f, static_cast<float>(swapChainExtent.width), static_cast<float>(swapChainExtent.height), 0.0f, 1.0f};
+
+		vk::PipelineRasterizationStateCreateInfo rasterizer{
+			.depthClampEnable        = vk::False,
+			.rasterizerDiscardEnable = vk::False,
+			.polygonMode             = vk::PolygonMode::eFill,
+			.cullMode                = vk::CullModeFlagBits::eBack,
+			.frontFace               = vk::FrontFace::eClockwise,
+			.depthBiasEnable         = vk::False,
+			.lineWidth               = 1.0f};
+		vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = vk::SampleCountFlagBits::e1, .sampleShadingEnable = vk::False};
+
+		vk::PipelineColorBlendAttachmentState colorBlendAttachment{
+			.blendEnable    = vk::False,
+			.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+		vk::PipelineColorBlendStateCreateInfo colorBlending{
+			.logicOpEnable = vk::False,
+			.logicOp = vk::LogicOp::eCopy,
+			.attachmentCount = 1,
+			.pAttachments = &colorBlendAttachment};
+		vk::PipelineLayoutCreateInfo pipelineLayoutInfo{.setLayoutCount = 0, .pushConstantRangeCount = 0};
+
+		pipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
+
+		vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> pipelineCreateInfoChain = {
+			{.stageCount          = 2,
+			 .pStages             = shaderStages,
+			 .pVertexInputState   = &vertexInputInfo,
+			 .pInputAssemblyState = &inputAssembly,
+			 .pViewportState      = &viewportState,
+			 .pRasterizationState = &rasterizer,
+			 .pMultisampleState   = &multisampling,
+			 .pColorBlendState    = &colorBlending,
+			 .pDynamicState       = &dynamicState,
+			 .layout              = pipelineLayout,
+			 .renderPass          = nullptr},
+			{.colorAttachmentCount = 1, .pColorAttachmentFormats = &swapChainSurfaceFormat.format}};
+		graphicsPipeline = vk::raii::Pipeline(device, nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
 	}
 
 	void mainLoop() {
