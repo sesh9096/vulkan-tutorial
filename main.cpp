@@ -228,10 +228,11 @@ class HelloTriangleApplication {
 		}
 
 		// Create a chain of feature structures
-		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT> featureChain = {
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceSynchronization2Features, vk::PhysicalDeviceDynamicRenderingFeatures, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT> featureChain = {
 			{},                               // vk::PhysicalDeviceFeatures2 (empty for now)
 			{.shaderDrawParameters = true},   // vk::PhysicalDeviceVulkan11Features
-			// {.synchronization2 = true,.dynamicRendering = true},      // Enable dynamic rendering from Vulkan 1.3
+			{.synchronization2 = true},       // Enable synchronization from extension
+			{.dynamicRendering = true},       // Enable dynamic rendering from extension
 			{.extendedDynamicState = true }   // Enable extended dynamic state from the extension
 		};
 
@@ -498,6 +499,7 @@ class HelloTriangleApplication {
 		auto [result, imageIndex] = swapChain.acquireNextImage(UINT64_MAX, *presentCompleteSemaphore, nullptr);
 
 		recordCommandBuffer(imageIndex);
+		queue.waitIdle();        // NOTE: for simplicity, wait for the queue to be idle before starting the frame
 		vk::PipelineStageFlags waitDestinationStageMask( vk::PipelineStageFlagBits::eColorAttachmentOutput );
 		const vk::SubmitInfo   submitInfo{
 			.waitSemaphoreCount   = 1,
