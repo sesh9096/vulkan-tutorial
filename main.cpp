@@ -15,6 +15,7 @@ import vulkan_hpp;
 
 constexpr uint32_t WIDTH  = 800;
 constexpr uint32_t HEIGHT = 600;
+constexpr int MAX_FRAMES_IN_FLIGHT = 2;
 
 const std::vector<char const*> validationLayers = {
     "VK_LAYER_KHRONOS_validation"
@@ -53,10 +54,11 @@ class HelloTriangleApplication {
 	vk::raii::PipelineLayout pipelineLayout = nullptr;
 	vk::raii::Pipeline graphicsPipeline = nullptr;
 	vk::raii::CommandPool commandPool = nullptr;
-	vk::raii::CommandBuffer commandBuffer = nullptr;
-	vk::raii::Semaphore presentCompleteSemaphore = nullptr;
-	vk::raii::Semaphore renderFinishedSemaphore  = nullptr;
-	vk::raii::Fence     drawFence                = nullptr;
+	std::vector<vk::raii::CommandBuffer> commandBuffers;
+	std::vector<vk::raii::Semaphore> presentCompleteSemaphores;
+	std::vector<vk::raii::Semaphore> renderFinishedSemaphores;
+	std::vector<vk::raii::Fence> inFlightFences;
+	uint32_t frameIndex = 0;
 
 	std::vector<const char*> requiredDeviceExtension = {vk::KHRSwapchainExtensionName, vk::KHRSynchronization2ExtensionName, vk::KHRDynamicRenderingExtensionName};
 
@@ -81,7 +83,7 @@ class HelloTriangleApplication {
 		createImageViews();
 		createGraphicsPipeline();
 		createCommandPool();
-		createCommandBuffer();
+		createCommandBuffers();
 		createSyncObjects();
 	}
 	void createInstance() {
@@ -384,17 +386,18 @@ class HelloTriangleApplication {
 		pipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
 
 		vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> pipelineCreateInfoChain = {
-			{.stageCount          = 2,
-			 .pStages             = shaderStages,
-			 .pVertexInputState   = &vertexInputInfo,
-			 .pInputAssemblyState = &inputAssembly,
-			 .pViewportState      = &viewportState,
-			 .pRasterizationState = &rasterizer,
-			 .pMultisampleState   = &multisampling,
-			 .pColorBlendState    = &colorBlending,
-			 .pDynamicState       = &dynamicState,
-			 .layout              = pipelineLayout,
-			 .renderPass          = nullptr},
+			{
+				.stageCount          = 2,
+				.pStages             = shaderStages,
+				.pVertexInputState   = &vertexInputInfo,
+				.pInputAssemblyState = &inputAssembly,
+				.pViewportState      = &viewportState,
+				.pRasterizationState = &rasterizer,
+				.pMultisampleState   = &multisampling,
+				.pColorBlendState    = &colorBlending,
+				.pDynamicState       = &dynamicState,
+				.layout              = pipelineLayout,
+				.renderPass          = nullptr},
 			{.colorAttachmentCount = 1, .pColorAttachmentFormats = &swapChainSurfaceFormat.format}};
 		graphicsPipeline = vk::raii::Pipeline(device, nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
 	}
@@ -405,12 +408,12 @@ class HelloTriangleApplication {
 			.queueFamilyIndex = queueIndex};
 		commandPool = vk::raii::CommandPool(device, poolInfo);
 	}
-	void createCommandBuffer() {
-		vk::CommandBufferAllocateInfo allocInfo{ .commandPool = commandPool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1 };
-
-		commandBuffer = std::move(vk::raii::CommandBuffers(device, allocInfo).front());
+	void createCommandBuffers() {
+		vk::CommandBufferAllocateInfo allocInfo{ .commandPool = commandPool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = MAX_FRAMES_IN_FLIGHT };
+		commandBuffers = vk::raii::CommandBuffers(device, allocInfo);
 	}
 	void recordCommandBuffer(uint32_t imageIndex) {
+		vk::raii::CommandBuffer &commandBuffer = commandBuffers[frameIndex];
 		commandBuffer.begin({});
 		transition_image_layout
 			(imageIndex,
@@ -442,26 +445,25 @@ class HelloTriangleApplication {
 		commandBuffer.draw(3, 1, 0, 0);
 		commandBuffer.endRendering();
 
-		transition_image_layout
-			(
-			 imageIndex,
-			 vk::ImageLayout::eColorAttachmentOptimal,
-			 vk::ImageLayout::ePresentSrcKHR,
-			 vk::AccessFlagBits2::eColorAttachmentWrite,             // srcAccessMask
-			 {},                                                     // dstAccessMask
-			 vk::PipelineStageFlagBits2::eColorAttachmentOutput,     // srcStage
-			 vk::PipelineStageFlagBits2::eBottomOfPipe               // dstStage
-			 );
+		transition_image_layout(
+			imageIndex,
+			vk::ImageLayout::eColorAttachmentOptimal,
+			vk::ImageLayout::ePresentSrcKHR,
+			vk::AccessFlagBits2::eColorAttachmentWrite,             // srcAccessMask
+			{},                                                     // dstAccessMask
+			vk::PipelineStageFlagBits2::eColorAttachmentOutput,     // srcStage
+			vk::PipelineStageFlagBits2::eBottomOfPipe               // dstStage
+			);
 		commandBuffer.end();
 	}
-	void transition_image_layout
-		(uint32_t                imageIndex,
-		 vk::ImageLayout         old_layout,
-		 vk::ImageLayout         new_layout,
-		 vk::AccessFlags2        src_access_mask,
-		 vk::AccessFlags2        dst_access_mask,
-		 vk::PipelineStageFlags2 src_stage_mask,
-		 vk::PipelineStageFlags2 dst_stage_mask) {
+	void transition_image_layout(
+		uint32_t                imageIndex,
+		vk::ImageLayout         old_layout,
+		vk::ImageLayout         new_layout,
+		vk::AccessFlags2        src_access_mask,
+		vk::AccessFlags2        dst_access_mask,
+		vk::PipelineStageFlags2 src_stage_mask,
+		vk::PipelineStageFlags2 dst_stage_mask) {
 		vk::ImageMemoryBarrier2 barrier = {
 			.srcStageMask        = src_stage_mask,
 			.srcAccessMask       = src_access_mask,
@@ -482,41 +484,47 @@ class HelloTriangleApplication {
 			.dependencyFlags         = {},
 			.imageMemoryBarrierCount = 1,
 			.pImageMemoryBarriers    = &barrier};
-		commandBuffer.pipelineBarrier2(dependency_info);
+		commandBuffers[frameIndex].pipelineBarrier2(dependency_info);
 	}
 	void createSyncObjects() {
-		presentCompleteSemaphore = vk::raii::Semaphore(device, vk::SemaphoreCreateInfo());
-		renderFinishedSemaphore  = vk::raii::Semaphore(device, vk::SemaphoreCreateInfo());
-		drawFence                = vk::raii::Fence(device, {.flags = vk::FenceCreateFlagBits::eSignaled});
+		for (size_t i = 0; i < swapChainImages.size(); i++) {
+			renderFinishedSemaphores.emplace_back(device, vk::SemaphoreCreateInfo());
+			presentCompleteSemaphores.emplace_back(device, vk::SemaphoreCreateInfo());
+			inFlightFences.emplace_back(device, vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
+		}
 	}
 
 	void drawFrame() {
-		auto fenceResult = device.waitForFences(*drawFence, vk::True, UINT64_MAX);
+		auto fenceResult = device.waitForFences(*inFlightFences[frameIndex], vk::True, UINT64_MAX);
 		if (fenceResult != vk::Result::eSuccess) {
 			throw std::runtime_error("failed to wait for fence!");
 		}
-		device.resetFences(*drawFence);
-		auto [result, imageIndex] = swapChain.acquireNextImage(UINT64_MAX, *presentCompleteSemaphore, nullptr);
+		device.resetFences(*inFlightFences[frameIndex]);
 
+		auto [result, imageIndex] = swapChain.acquireNextImage(UINT64_MAX, *presentCompleteSemaphores[frameIndex], nullptr);
+
+		commandBuffers[frameIndex].reset();
 		recordCommandBuffer(imageIndex);
-		queue.waitIdle();        // NOTE: for simplicity, wait for the queue to be idle before starting the frame
-		vk::PipelineStageFlags waitDestinationStageMask( vk::PipelineStageFlagBits::eColorAttachmentOutput );
+
+		vk::PipelineStageFlags waitDestinationStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput);
 		const vk::SubmitInfo   submitInfo{
 			.waitSemaphoreCount   = 1,
-			.pWaitSemaphores      = &*presentCompleteSemaphore,
+			.pWaitSemaphores      = &*presentCompleteSemaphores[frameIndex],
 			.pWaitDstStageMask    = &waitDestinationStageMask,
 			.commandBufferCount   = 1,
-			.pCommandBuffers      = &*commandBuffer,
+			.pCommandBuffers      = &*commandBuffers[frameIndex],
 			.signalSemaphoreCount = 1,
-			.pSignalSemaphores    = &*renderFinishedSemaphore};
-		queue.submit(submitInfo, *drawFence);
+			.pSignalSemaphores    = &*renderFinishedSemaphores[imageIndex]};
+		queue.submit(submitInfo, *inFlightFences[frameIndex]);
+
 		const vk::PresentInfoKHR presentInfoKHR{
 			.waitSemaphoreCount = 1,
-			.pWaitSemaphores    = &*renderFinishedSemaphore,
+			.pWaitSemaphores    = &*renderFinishedSemaphores[imageIndex],
 			.swapchainCount     = 1,
 			.pSwapchains        = &*swapChain,
 			.pImageIndices      = &imageIndex};
 		result = queue.presentKHR(presentInfoKHR);
+		frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
 	}
 	void mainLoop() {
 		std::cout << "Starting main loop" << std::endl;
@@ -549,5 +557,5 @@ int main() {
 }
 
 // Local Variables:
-// c-file-style: "java"
+// c-file-style: "awk"
 // End:
