@@ -59,6 +59,7 @@ class HelloTriangleApplication {
 	std::vector<vk::raii::Semaphore> renderFinishedSemaphores;
 	std::vector<vk::raii::Fence> inFlightFences;
 	uint32_t frameIndex = 0;
+	bool framebufferResized = false;
 
 	std::vector<const char*> requiredDeviceExtension = {vk::KHRSwapchainExtensionName, vk::KHRSynchronization2ExtensionName, vk::KHRDynamicRenderingExtensionName};
 
@@ -66,11 +67,15 @@ class HelloTriangleApplication {
 		if(!glfwInit()) throw std::runtime_error("Glfw Init Exception");
 
 		glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-		glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-
 		window = glfwCreateWindow(WIDTH, HEIGHT, "Vulkan", nullptr, nullptr);
 		if (!window) throw std::runtime_error("Create Window Exception");
+		glfwSetWindowUserPointer(window, this);
+		glfwSetFramebufferSizeCallback(window, framebufferResizeCallback);
+	}
 
+	static void framebufferResizeCallback(GLFWwindow* window, int width, int height) {
+		auto app = reinterpret_cast<HelloTriangleApplication*>(glfwGetWindowUserPointer(window));
+		app->framebufferResized = true;
 	}
 
 	void initVulkan() {
@@ -308,6 +313,19 @@ class HelloTriangleApplication {
 		swapChain       = vk::raii::SwapchainKHR(device, swapChainCreateInfo);
 		swapChainImages = swapChain.getImages();
 	}
+	void cleanupSwapChain() {
+		swapChainImageViews.clear();
+		swapChain = nullptr;
+	}
+
+	void recreateSwapChain() {
+		device.waitIdle();
+
+		cleanupSwapChain();
+
+		createSwapChain();
+		createImageViews();
+	}
 	void createImageViews() {
 		assert(swapChainImageViews.empty());
 
@@ -499,13 +517,22 @@ class HelloTriangleApplication {
 		if (fenceResult != vk::Result::eSuccess) {
 			throw std::runtime_error("failed to wait for fence!");
 		}
-		device.resetFences(*inFlightFences[frameIndex]);
-
 		auto [result, imageIndex] = swapChain.acquireNextImage(UINT64_MAX, *presentCompleteSemaphores[frameIndex], nullptr);
+
+		if (result == vk::Result::eErrorOutOfDateKHR) {
+			recreateSwapChain();
+			return;
+		}
+		if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR) {
+			assert(result == vk::Result::eTimeout || result == vk::Result::eNotReady);
+			throw std::runtime_error("failed to acquire swap chain image!");
+		}
+
+		// Only reset the fence if we are submitting work
+		device.resetFences(*inFlightFences[frameIndex]);
 
 		commandBuffers[frameIndex].reset();
 		recordCommandBuffer(imageIndex);
-
 		vk::PipelineStageFlags waitDestinationStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput);
 		const vk::SubmitInfo   submitInfo{
 			.waitSemaphoreCount   = 1,
@@ -523,7 +550,15 @@ class HelloTriangleApplication {
 			.swapchainCount     = 1,
 			.pSwapchains        = &*swapChain,
 			.pImageIndices      = &imageIndex};
+
 		result = queue.presentKHR(presentInfoKHR);
+		if ((result == vk::Result::eSuboptimalKHR) || (result == vk::Result::eErrorOutOfDateKHR) || framebufferResized) {
+			framebufferResized = false;
+			recreateSwapChain();
+		} else {
+			// There are no other success codes than eSuccess; on any error code, presentKHR already threw an exception.
+			assert(result == vk::Result::eSuccess);
+		}
 		frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
 	}
 	void mainLoop() {
@@ -537,8 +572,8 @@ class HelloTriangleApplication {
 	}
 
 	void cleanup() {
+		cleanupSwapChain();
 		glfwDestroyWindow(window);
-
 		glfwTerminate();
 	}
 };
