@@ -15,7 +15,7 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../cmake")
 
 find_package(glfw3 REQUIRED)
-# find_package(glm REQUIRED)
+find_package(glm REQUIRED)
 find_package(Vulkan 1.4.335 REQUIRED)
 # find_package(tinyobjloader REQUIRED)
 # find_package(tinygltf REQUIRED)
