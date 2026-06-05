@@ -12,7 +12,7 @@ if(ENABLE_CPP20_MODULE)
   set(CMAKE_CXX_SCAN_FOR_MODULES ON)
 endif()
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../cmake")
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMake")
 
 find_package(glfw3 REQUIRED)
 find_package(glm REQUIRED)
@@ -69,8 +69,8 @@ else()
   )
 endif()
 
-# find_package(stb REQUIRED)
-# set(STB_INCLUDEDIR ${stb_INCLUDE_DIRS})
+find_package(stb REQUIRED)
+set(STB_INCLUDEDIR ${stb_INCLUDE_DIRS})
 
 find_program(SLANGC_EXECUTABLE slangc HINTS $ENV{VULKAN_SDK}/bin REQUIRED)
 
@@ -115,6 +115,7 @@ add_custom_target(${SHADER_TARGET} DEPENDS ${SHADERS_DIR}/slang.spv)
 add_dependencies(${TEMPLATE_NAME} ${SHADER_TARGET})
 
 # Assets
-set (ASSET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../assets/")
+set (ASSET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/")
+file (COPY ${ASSET_DIR}/texture.jpg DESTINATION ${TEMPLATE_DIR}/textures)
 # file (COPY ${ASSET_DIR}/viking_room.obj DESTINATION ${TEMPLATE_DIR}/models)
 # file (COPY ${ASSET_DIR}/viking_room.png DESTINATION ${TEMPLATE_DIR}/textures)
