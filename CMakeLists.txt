@@ -99,8 +99,8 @@ endif()
 # Slang shader
 set (SHADER_TARGET ${TEMPLATE_NAME}Shader)
 set (SHADERS_DIR ${TEMPLATE_DIR}/shaders)
-# set (SHADER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/shader.slang")
-set (SHADER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/triangle.slang")
+set (SHADER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/shader.slang")
+# set (SHADER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/triangle.slang")
 set (ENTRY_POINTS -entry vertMain -entry fragMain)
 add_custom_command(OUTPUT ${SHADERS_DIR} COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADERS_DIR})
 add_custom_command(
