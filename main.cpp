@@ -120,6 +120,10 @@ class HelloTriangleApplication {
 	vk::raii::DeviceMemory textureImageMemory = nullptr;
 	vk::raii::ImageView textureImageView = nullptr;
 	vk::raii::Sampler textureSampler = nullptr;
+	vk::SampleCountFlagBits msaaSamples = vk::SampleCountFlagBits::e1;
+	vk::raii::Image colorImage = nullptr;
+	vk::raii::DeviceMemory colorImageMemory = nullptr;
+	vk::raii::ImageView colorImageView = nullptr;
 	vk::Format depthFormat;
 	vk::raii::Image depthImage = nullptr;
 	vk::raii::DeviceMemory depthImageMemory = nullptr;
@@ -164,6 +168,7 @@ class HelloTriangleApplication {
 		createDescriptorSetLayout();
 		createGraphicsPipeline();
 		createCommandPool();
+		createColorResources();
 		createDepthResources();
 		createTextureImage();
 		createTextureImageView();
@@ -304,6 +309,7 @@ class HelloTriangleApplication {
 			throw std::runtime_error( "failed to find a suitable GPU!" );
 		}
 		physicalDevice = *devIter;
+		msaaSamples = getMaxUsableSampleCount();
 	}
 
 	void createLogicalDevice() {
@@ -341,6 +347,19 @@ class HelloTriangleApplication {
 		};
 		device = vk::raii::Device(physicalDevice, deviceCreateInfo);
 		queue = vk::raii::Queue(device, queueIndex, 0);
+	}
+	vk::SampleCountFlagBits getMaxUsableSampleCount() {
+		vk::PhysicalDeviceProperties physicalDeviceProperties = physicalDevice.getProperties();
+
+		vk::SampleCountFlags counts = physicalDeviceProperties.limits.framebufferColorSampleCounts & physicalDeviceProperties.limits.framebufferDepthSampleCounts;
+		if (counts & vk::SampleCountFlagBits::e64) { return vk::SampleCountFlagBits::e64; }
+		if (counts & vk::SampleCountFlagBits::e32) { return vk::SampleCountFlagBits::e32; }
+		if (counts & vk::SampleCountFlagBits::e16) { return vk::SampleCountFlagBits::e16; }
+		if (counts & vk::SampleCountFlagBits::e8) { return vk::SampleCountFlagBits::e8; }
+		if (counts & vk::SampleCountFlagBits::e4) { return vk::SampleCountFlagBits::e4; }
+		if (counts & vk::SampleCountFlagBits::e2) { return vk::SampleCountFlagBits::e2; }
+
+		return vk::SampleCountFlagBits::e1;
 	}
 
 	vk::SurfaceFormatKHR chooseSwapSurfaceFormat(std::vector<vk::SurfaceFormatKHR> const &availableFormats) {
@@ -417,6 +436,7 @@ class HelloTriangleApplication {
 		cleanupSwapChain();
 		createSwapChain();
 		createImageViews();
+		createColorResources();
 		createDepthResources();
 	}
 	void createImageViews() {
@@ -489,7 +509,7 @@ class HelloTriangleApplication {
 			.frontFace               = vk::FrontFace::eCounterClockwise,
 			.depthBiasEnable         = vk::False,
 			.lineWidth               = 1.0f};
-		vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = vk::SampleCountFlagBits::e1, .sampleShadingEnable = vk::False};
+		vk::PipelineMultisampleStateCreateInfo multisampling{.rasterizationSamples = msaaSamples, .sampleShadingEnable = vk::False};
 
 		vk::PipelineColorBlendAttachmentState colorBlendAttachment{
 			.blendEnable    = vk::False,
@@ -537,6 +557,12 @@ class HelloTriangleApplication {
 			.queueFamilyIndex = queueIndex};
 		commandPool = vk::raii::CommandPool(device, poolInfo);
 	}
+	void createColorResources() {
+		vk::Format colorFormat = swapChainSurfaceFormat.format;
+
+		createImage(swapChainExtent.width, swapChainExtent.height, 1, msaaSamples, colorFormat, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eTransientAttachment | vk::ImageUsageFlagBits::eColorAttachment,  vk::MemoryPropertyFlagBits::eDeviceLocal, colorImage, colorImageMemory);
+		colorImageView = createImageView(colorImage, colorFormat, vk::ImageAspectFlagBits::eColor, 1);
+	}
 	vk::Format findSupportedFormat(const std::vector<vk::Format>& candidates, vk::ImageTiling tiling, vk::FormatFeatureFlags features) {
 		for (const auto format : candidates) {
 			vk::FormatProperties props = physicalDevice.getFormatProperties(format);
@@ -560,7 +586,7 @@ class HelloTriangleApplication {
 	}
 	void createDepthResources() {
 		depthFormat = findDepthFormat();
-		createImage(swapChainExtent.width, swapChainExtent.height, 1, depthFormat, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eDepthStencilAttachment, vk::MemoryPropertyFlagBits::eDeviceLocal, depthImage, depthImageMemory);
+		createImage(swapChainExtent.width, swapChainExtent.height, 1, msaaSamples, depthFormat, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eDepthStencilAttachment, vk::MemoryPropertyFlagBits::eDeviceLocal, depthImage, depthImageMemory);
 		depthImageView = createImageView(depthImage, depthFormat, vk::ImageAspectFlagBits::eDepth, 1);
 	}
 	void createTextureImage() {
@@ -580,7 +606,7 @@ class HelloTriangleApplication {
 
 		// vk::raii::Image textureImageTemp({});
 		// vk::raii::DeviceMemory textureImageMemoryTemp({});
-		createImage(texWidth, texHeight, mipLevels, vk::Format::eR8G8B8A8Srgb, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled, vk::MemoryPropertyFlagBits::eDeviceLocal, textureImage, textureImageMemory);
+		createImage(texWidth, texHeight, mipLevels, vk::SampleCountFlagBits::e1,vk::Format::eR8G8B8A8Srgb, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled, vk::MemoryPropertyFlagBits::eDeviceLocal, textureImage, textureImageMemory);
 
 		transitionImageLayout(textureImage, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, mipLevels);
 		copyBufferToImage(stagingBuffer, textureImage, static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight));
@@ -646,9 +672,9 @@ class HelloTriangleApplication {
 		commandBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, barrier);
 		endSingleTimeCommands(*commandBuffer);
 	}
-	void createImage(uint32_t width, uint32_t height, uint32_t mipLevels, vk::Format format, vk::ImageTiling tiling, vk::ImageUsageFlags usage, vk::MemoryPropertyFlags properties, vk::raii::Image& image, vk::raii::DeviceMemory& imageMemory) {
+	void createImage(uint32_t width, uint32_t height, uint32_t mipLevels, vk::SampleCountFlagBits numSamples, vk::Format format, vk::ImageTiling tiling, vk::ImageUsageFlags usage, vk::MemoryPropertyFlags properties, vk::raii::Image& image, vk::raii::DeviceMemory& imageMemory) {
 		vk::ImageCreateInfo imageInfo{ .imageType = vk::ImageType::e2D, .format = format,
-			.extent = {width, height, 1}, .mipLevels = mipLevels, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+			.extent = {width, height, 1}, .mipLevels = mipLevels, .arrayLayers = 1, .samples = numSamples,
 			.tiling = tiling, .usage = usage, .sharingMode = vk::SharingMode::eExclusive};
 		image = vk::raii::Image(device, imageInfo);
 		vk::MemoryRequirements memRequirements = image.getMemoryRequirements();
@@ -890,6 +916,15 @@ class HelloTriangleApplication {
 			vk::PipelineStageFlagBits2::eColorAttachmentOutput,        // dstStage
 			vk::ImageAspectFlagBits::eColor);
 		transition_image_layout(
+			*colorImage,
+			vk::ImageLayout::eUndefined,
+			vk::ImageLayout::eColorAttachmentOptimal,
+			vk::AccessFlagBits2::eColorAttachmentWrite,
+			vk::AccessFlagBits2::eColorAttachmentWrite,
+			vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+			vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+			vk::ImageAspectFlagBits::eColor);
+		transition_image_layout(
 			*depthImage,
 			vk::ImageLayout::eUndefined,
 			vk::ImageLayout::eDepthAttachmentOptimal,
@@ -901,12 +936,15 @@ class HelloTriangleApplication {
 
 		vk::ClearValue clearColor = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 1.0f);
 		vk::ClearValue clearDepth = vk::ClearDepthStencilValue(1.0f, 0);
-		vk::RenderingAttachmentInfo attachmentInfo = {
-			.imageView   = swapChainImageViews[imageIndex],
-			.imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
-			.loadOp      = vk::AttachmentLoadOp::eClear,
-			.storeOp     = vk::AttachmentStoreOp::eStore,
-			.clearValue  = clearColor};
+		vk::RenderingAttachmentInfo colorAttachmentInfo = {
+			.imageView          = colorImageView,
+			.imageLayout        = vk::ImageLayout::eColorAttachmentOptimal,
+			.resolveMode        = vk::ResolveModeFlagBits::eAverage,
+			.resolveImageView   = swapChainImageViews[imageIndex],
+			.resolveImageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+			.loadOp             = vk::AttachmentLoadOp::eClear,
+			.storeOp            = vk::AttachmentStoreOp::eStore,
+			.clearValue         = clearColor};
 		vk::RenderingAttachmentInfo depthAttachmentInfo = {
 			.imageView   = depthImageView,
 			.imageLayout = vk::ImageLayout::eDepthAttachmentOptimal,
@@ -917,7 +955,7 @@ class HelloTriangleApplication {
 			.renderArea           = {.offset = {0, 0}, .extent = swapChainExtent},
 			.layerCount           = 1,
 			.colorAttachmentCount = 1,
-			.pColorAttachments    = &attachmentInfo,
+			.pColorAttachments    = &colorAttachmentInfo,
 			.pDepthAttachment = &depthAttachmentInfo};
 		commandBuffer.beginRendering(renderingInfo);
 		commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *graphicsPipeline);
