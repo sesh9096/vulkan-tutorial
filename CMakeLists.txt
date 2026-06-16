@@ -18,8 +18,8 @@ find_package(glfw3 REQUIRED)
 find_package(glm REQUIRED)
 find_package(Vulkan 1.4.335 REQUIRED)
 find_package(tinyobjloader REQUIRED)
-# find_package(tinygltf REQUIRED)
-# find_package(KTX REQUIRED)
+find_package(tinygltf REQUIRED)
+find_package(KTX REQUIRED)
 
 # Set up Vulkan C++ module only if enabled
 if(ENABLE_CPP20_MODULE)
@@ -79,7 +79,7 @@ set(TEMPLATE_DIR ${CMAKE_BINARY_DIR}/${TEMPLATE_NAME})
 add_executable (${TEMPLATE_NAME} main.cpp)
 set_target_properties (${TEMPLATE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${TEMPLATE_DIR})
 set_target_properties (${TEMPLATE_NAME} PROPERTIES CXX_STANDARD 20)
-target_link_libraries (${TEMPLATE_NAME} Vulkan::cppm glfw)
+target_link_libraries (${TEMPLATE_NAME} Vulkan::cppm glfw KTX::ktx)
 target_include_directories (${TEMPLATE_NAME} PRIVATE ${STB_INCLUDEDIR})
 
 # Add compile definition if C++ 20 module is enabled
@@ -115,7 +115,9 @@ add_custom_target(${SHADER_TARGET} DEPENDS ${SHADERS_DIR}/slang.spv)
 add_dependencies(${TEMPLATE_NAME} ${SHADER_TARGET})
 
 # Assets
-set (ASSET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/")
+set (ASSET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets")
 file (COPY ${ASSET_DIR}/texture.jpg DESTINATION ${TEMPLATE_DIR}/textures)
 file (COPY ${ASSET_DIR}/viking_room.obj DESTINATION ${TEMPLATE_DIR}/models)
 file (COPY ${ASSET_DIR}/viking_room.png DESTINATION ${TEMPLATE_DIR}/textures)
+file (COPY ${ASSET_DIR}/viking_room.glb DESTINATION ${TEMPLATE_DIR}/models)
+file (COPY ${ASSET_DIR}/viking_room.ktx2 DESTINATION ${TEMPLATE_DIR}/textures)
