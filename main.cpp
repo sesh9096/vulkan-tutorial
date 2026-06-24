@@ -1,10 +1,9 @@
-// Sample by Sascha Willems
-// Contact: webmaster@saschawillems.de
-
 #include <algorithm>
 #include <array>
 #include <assert.h>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -13,7 +12,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
-#include <vector>
+#include <thread>
 
 #if defined(__INTELLISENSE__) || !defined(USE_CPP20_MODULES)
 #	include <vulkan/vulkan_raii.hpp>
@@ -74,6 +73,60 @@ std::string execDir() {
 	return std::string(buf);
 }
 
+// Thread-safe resource manager
+class ThreadSafeResourceManager {
+private:
+	std::mutex resourceMutex;
+	// Resources that need thread-safe access
+	std::vector<vk::raii::CommandPool> commandPools;
+	std::vector<vk::raii::CommandBuffer> commandBuffers;
+
+public:
+	// Create a command pool for each worker thread
+	void createThreadCommandPools(vk::raii::Device& device, uint32_t queueFamilyIndex, uint32_t threadCount) {
+		std::lock_guard<std::mutex> lock(resourceMutex);
+
+		commandPools.clear();
+		for (uint32_t i = 0; i < threadCount; i++) {
+			vk::CommandPoolCreateInfo poolInfo{
+				.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+				.queueFamilyIndex = queueFamilyIndex
+			};
+			commandPools.emplace_back(device, poolInfo);
+		}
+	}
+
+	// Get a command pool for a specific thread
+	vk::raii::CommandPool& getCommandPool(uint32_t threadIndex) {
+		std::lock_guard<std::mutex> lock(resourceMutex);
+		return commandPools[threadIndex];
+	}
+
+	// Allocate command buffers for each thread
+	void allocateCommandBuffers(vk::raii::Device& device, uint32_t threadCount, uint32_t buffersPerThread) {
+		std::lock_guard<std::mutex> lock(resourceMutex);
+
+		commandBuffers.clear();
+		for (uint32_t i = 0; i < threadCount; i++) {
+			vk::CommandBufferAllocateInfo allocInfo{
+				.commandPool = *commandPools[i],
+				.level = vk::CommandBufferLevel::ePrimary,
+				.commandBufferCount = buffersPerThread
+			};
+			auto threadBuffers = device.allocateCommandBuffers(allocInfo);
+			for (auto& buffer : threadBuffers) {
+				commandBuffers.emplace_back(std::move(buffer));
+			}
+		}
+	}
+
+	// Get a command buffer
+	vk::raii::CommandBuffer& getCommandBuffer(uint32_t index) {
+		std::lock_guard<std::mutex> lock(resourceMutex);
+		return commandBuffers[index];
+	}
+};
+
 class ComputeShaderApplication
 {
   public:
@@ -81,6 +134,7 @@ class ComputeShaderApplication
 	{
 		initWindow();
 		initVulkan();
+		initThreads();
 		mainLoop();
 		cleanup();
 	}
@@ -119,11 +173,12 @@ class ComputeShaderApplication
 	std::vector<vk::raii::DescriptorSet> computeDescriptorSets;
 
 	vk::raii::CommandPool                commandPool = nullptr;
-	std::vector<vk::raii::CommandBuffer> commandBuffers;
+	std::vector<vk::raii::CommandBuffer> graphicsCommandBuffers;
 	std::vector<vk::raii::CommandBuffer> computeCommandBuffers;
 
-	vk::raii::Semaphore          semaphore     = nullptr;
+	vk::raii::Semaphore          timelineSemaphore     = nullptr;
 	uint64_t                     timelineValue = 0;
+	std::vector<vk::raii::Semaphore> imageAvailableSemaphores;
 	std::vector<vk::raii::Fence> inFlightFences;
 	uint32_t                     frameIndex = 0;
 
@@ -132,6 +187,26 @@ class ComputeShaderApplication
 	bool framebufferResized = false;
 
 	double lastTime = 0.0f;
+	// Thread-related members
+	uint32_t threadCount;
+	std::vector<std::thread> workerThreads;
+	std::atomic<bool> shouldExit{false};
+	std::vector<std::atomic<bool>> threadWorkReady;
+	std::vector<std::atomic<bool>> threadWorkDone;
+
+	// Synchronization primitives
+	std::mutex queueSubmitMutex;
+	std::condition_variable workCompleteCv;
+
+	// Resource manager
+	ThreadSafeResourceManager resourceManager;
+
+	// Particle system data
+	struct ParticleGroup {
+		uint32_t startIndex;
+		uint32_t count;
+	};
+	std::vector<ParticleGroup> particleGroups;
 
 	std::vector<const char*> requiredDeviceExtension = {vk::KHRSwapchainExtensionName, vk::KHRSynchronization2ExtensionName, vk::KHRDynamicRenderingExtensionName};
 
@@ -153,6 +228,107 @@ class ComputeShaderApplication
 	{
 		auto app                = static_cast<ComputeShaderApplication *>(glfwGetWindowUserPointer(window));
 		app->framebufferResized = true;
+	}
+	void initThreads() {
+		// Determine the number of threads to use (leave one core for the main thread)
+		threadCount = std::max(1u, std::thread::hardware_concurrency() - 1);
+
+		threadWorkReady = std::vector<std::atomic<bool>>(threadCount);
+		threadWorkDone  = std::vector<std::atomic<bool>>(threadCount);
+
+		for (uint32_t i = 0; i < threadCount; i++) {
+			threadWorkReady[i] = false;
+			threadWorkDone[i] = true;
+		}
+
+		// Create command pools for each thread
+		resourceManager.createThreadCommandPools(device, queueIndex, threadCount);
+		resourceManager.allocateCommandBuffers(device, threadCount, 1);
+
+		// Divide particles into groups, one for each thread
+		const uint32_t particlesPerThread = PARTICLE_COUNT / threadCount;
+		particleGroups.resize(threadCount);
+
+		for (uint32_t i = 0; i < threadCount; i++) {
+			particleGroups[i].startIndex = i * particlesPerThread;
+			particleGroups[i].count = (i == threadCount - 1) ?
+				(PARTICLE_COUNT - i * particlesPerThread) : particlesPerThread;
+		}
+
+		// Start worker threads
+		for (uint32_t i = 0; i < threadCount; i++) {
+			workerThreads.emplace_back(&ComputeShaderApplication::workerThreadFunc, this, i);
+		}
+	}
+
+	void workerThreadFunc(uint32_t threadIndex) {
+		while (!shouldExit) {
+			// Wait for work to be ready
+			if (!threadWorkReady[threadIndex]) {
+				std::this_thread::yield();
+				continue;
+			}
+
+			// Get the particle group for this thread
+			const ParticleGroup& group = particleGroups[threadIndex];
+
+			// Get the command buffer for this thread
+			vk::raii::CommandBuffer& cmdBuffer = resourceManager.getCommandBuffer(threadIndex);
+
+			// Record commands for this particle group
+			recordComputeCommandBuffer(cmdBuffer, group.startIndex, group.count);
+
+			// Mark work as done
+			threadWorkDone[threadIndex] = true;
+			threadWorkReady[threadIndex] = false;
+
+			// Notify main thread
+			workCompleteCv.notify_one();
+		}
+	}
+
+	void recordComputeCommandBuffer(vk::raii::CommandBuffer& cmdBuffer, uint32_t startIndex, uint32_t count) {
+		cmdBuffer.reset();
+		cmdBuffer.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+
+		// Bind compute pipeline and descriptor sets
+		cmdBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *computePipeline);
+		cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *computePipelineLayout, 0, {*computeDescriptorSets[frameIndex]}, {});
+
+		// Add a push constant to specify the particle range for this thread
+		struct PushConstants {
+			uint32_t startIndex;
+			uint32_t count;
+		} pushConstants{startIndex, count};
+
+		cmdBuffer.pushConstants<PushConstants>(*computePipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, pushConstants);
+
+		// Dispatch compute work
+		uint32_t groupCount = (count + 255) / 256;
+		cmdBuffer.dispatch(groupCount, 1, 1);
+
+		cmdBuffer.end();
+	}
+
+	void signalThreadsToWork() {
+		// Signal all threads to start working
+		for (uint32_t i = 0; i < threadCount; i++) {
+			threadWorkDone[i] = false;
+			threadWorkReady[i] = true;
+		}
+	}
+
+	void waitForThreadsToComplete() {
+		// Wait for all threads to complete their work
+		std::unique_lock<std::mutex> lock(queueSubmitMutex);
+		workCompleteCv.wait(lock, [this]() {
+			for (uint32_t i = 0; i < threadCount; i++) {
+				if (!threadWorkDone[i]) {
+					return false;
+				}
+			}
+			return true;
+		});
 	}
 
 	void initVulkan()
@@ -503,8 +679,13 @@ class ComputeShaderApplication
 	{
 		vk::raii::ShaderModule shaderModule = createShaderModule(readFile(execDir() + "shaders/slang.spv"));
 
+		vk::PushConstantRange pushConstantRange{
+			.stageFlags = vk::ShaderStageFlagBits::eCompute,
+			.offset     = 0,
+			.size       = sizeof(uint32_t) * 2        // startIndex and count
+		};
 		vk::PipelineShaderStageCreateInfo computeShaderStageInfo{.stage = vk::ShaderStageFlagBits::eCompute, .module = shaderModule, .pName = "compMain"};
-		vk::PipelineLayoutCreateInfo      pipelineLayoutInfo{.setLayoutCount = 1, .pSetLayouts = &*computeDescriptorSetLayout};
+		vk::PipelineLayoutCreateInfo      pipelineLayoutInfo{.setLayoutCount = 1, .pSetLayouts = &*computeDescriptorSetLayout, .pushConstantRangeCount = 1, .pPushConstantRanges = &pushConstantRange};
 		computePipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
 		vk::ComputePipelineCreateInfo pipelineInfo{.stage = computeShaderStageInfo, .layout = *computePipelineLayout};
 		computePipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
@@ -683,12 +864,12 @@ class ComputeShaderApplication
 
 	void createCommandBuffers()
 	{
-		commandBuffers.clear();
+		graphicsCommandBuffers.clear();
 		vk::CommandBufferAllocateInfo allocInfo{};
 		allocInfo.commandPool        = *commandPool;
 		allocInfo.level              = vk::CommandBufferLevel::ePrimary;
 		allocInfo.commandBufferCount = MAX_FRAMES_IN_FLIGHT;
-		commandBuffers               = vk::raii::CommandBuffers(device, allocInfo);
+		graphicsCommandBuffers       = vk::raii::CommandBuffers(device, allocInfo);
 	}
 
 	void createComputeCommandBuffers()
@@ -701,9 +882,9 @@ class ComputeShaderApplication
 		computeCommandBuffers        = vk::raii::CommandBuffers(device, allocInfo);
 	}
 
-	void recordCommandBuffer(uint32_t imageIndex)
+	void recordGraphicsCommandBuffer(uint32_t imageIndex)
 	{
-		auto &commandBuffer = commandBuffers[frameIndex];
+		auto &commandBuffer = graphicsCommandBuffers[frameIndex];
 		commandBuffer.reset();
 		commandBuffer.begin({});
 		// Before starting rendering, transition the swapchain image to COLOR_ATTACHMENT_OPTIMAL
@@ -777,31 +958,21 @@ class ComputeShaderApplication
 		    .dependencyFlags         = {},
 		    .imageMemoryBarrierCount = 1,
 		    .pImageMemoryBarriers    = &barrier};
-		commandBuffers[frameIndex].pipelineBarrier2(dependency_info);
-	}
-
-	void recordComputeCommandBuffer()
-	{
-		auto &commandBuffer = computeCommandBuffers[frameIndex];
-		commandBuffer.reset();
-		commandBuffer.begin({});
-		commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, computePipeline);
-		commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, computePipelineLayout, 0, {computeDescriptorSets[frameIndex]}, {});
-		commandBuffer.dispatch(PARTICLE_COUNT / 256, 1, 1);
-		commandBuffer.end();
+		graphicsCommandBuffers[frameIndex].pipelineBarrier2(dependency_info);
 	}
 
 	void createSyncObjects()
 	{
+		imageAvailableSemaphores.clear();
 		inFlightFences.clear();
 
 		vk::SemaphoreTypeCreateInfo semaphoreType{.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
-		semaphore     = vk::raii::Semaphore(device, {.pNext = &semaphoreType});
+		timelineSemaphore = vk::raii::Semaphore(device, {.pNext = &semaphoreType});
 		timelineValue = 0;
 
-		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-		{
-			vk::FenceCreateInfo fenceInfo{};
+		for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+			imageAvailableSemaphores.emplace_back(device, vk::SemaphoreCreateInfo());
+			vk::FenceCreateInfo fenceInfo{.flags = vk::FenceCreateFlagBits::eSignaled};
 			inFlightFences.emplace_back(device, fenceInfo);
 		}
 	}
@@ -816,103 +987,138 @@ class ComputeShaderApplication
 
 	void drawFrame()
 	{
-		auto [result, imageIndex] = swapChain.acquireNextImage(UINT64_MAX, nullptr, *inFlightFences[frameIndex]);
-		auto fenceResult          = device.waitForFences(*inFlightFences[frameIndex], vk::True, UINT64_MAX);
+		// Wait for the previous frame to finish
+		auto fenceResult = device.waitForFences(*inFlightFences[frameIndex], vk::True, UINT64_MAX);
 		if (fenceResult != vk::Result::eSuccess)
 		{
 			throw std::runtime_error("failed to wait for fence!");
 		}
-		device.resetFences(*inFlightFences[frameIndex]);
+		if (framebufferResized) {
+			framebufferResized = false;
+			recreateSwapChain();
+			return;
+		}
 
-		// Update timeline value for this frame
+		// Acquire the next image
+		auto [result, imageIndex] = swapChain.acquireNextImage(UINT64_MAX, *imageAvailableSemaphores[frameIndex], nullptr);
+
+		if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+			framebufferResized = false;
+			recreateSwapChain();
+			return;
+		}
+
+		// Update timeline values for synchronization
 		uint64_t computeWaitValue    = timelineValue;
 		uint64_t computeSignalValue  = ++timelineValue;
 		uint64_t graphicsWaitValue   = computeSignalValue;
 		uint64_t graphicsSignalValue = ++timelineValue;
 
+		// Update uniform buffers
 		updateUniformBuffer(frameIndex);
 
+		// Signal worker threads to start recording compute command buffers
+		signalThreadsToWork();
+
+		// While worker threads are busy, record the graphics command buffer on the main thread
+		recordGraphicsCommandBuffer(imageIndex);
+
+		// Wait for all worker threads to complete
+		waitForThreadsToComplete();
+
+		// Collect command buffers from all threads
+		std::vector<vk::CommandBuffer> computeCmdBuffers;
+		for (uint32_t i = 0; i < threadCount; i++) {
+			computeCmdBuffers.push_back(*resourceManager.getCommandBuffer(i));
+		}
+		// Ensure we have at least one command buffer
+		if (computeCmdBuffers.empty()) {
+			std::cout << "compute command buffers empty" << std::endl;
+			return;
+		}
+
+		// Set up compute submission
+		vk::TimelineSemaphoreSubmitInfo computeTimelineInfo{
+			.waitSemaphoreValueCount   = 1,
+			.pWaitSemaphoreValues      = &computeWaitValue,
+			.signalSemaphoreValueCount = 1,
+			.pSignalSemaphoreValues    = &computeSignalValue};
+
+		vk::PipelineStageFlags waitStages[] = {vk::PipelineStageFlagBits::eComputeShader};
+
+		vk::SubmitInfo computeSubmitInfo{
+			.pNext                = &computeTimelineInfo,
+			.waitSemaphoreCount   = 1,
+			.pWaitSemaphores      = &*timelineSemaphore,
+			.pWaitDstStageMask    = waitStages,
+			.commandBufferCount   = static_cast<uint32_t>(computeCmdBuffers.size()),
+			.pCommandBuffers      = computeCmdBuffers.data(),
+			.signalSemaphoreCount = 1,
+			.pSignalSemaphores    = &*timelineSemaphore};
+
+		// Submit compute work
 		{
-			recordComputeCommandBuffer();
-			// Submit compute work
-			vk::TimelineSemaphoreSubmitInfo computeTimelineInfo{
-			    .waitSemaphoreValueCount   = 1,
-			    .pWaitSemaphoreValues      = &computeWaitValue,
-			    .signalSemaphoreValueCount = 1,
-			    .pSignalSemaphoreValues    = &computeSignalValue};
-
-			vk::PipelineStageFlags waitStages[] = {vk::PipelineStageFlagBits::eComputeShader};
-
-			vk::SubmitInfo computeSubmitInfo{
-			    .pNext                = &computeTimelineInfo,
-			    .waitSemaphoreCount   = 1,
-			    .pWaitSemaphores      = &*semaphore,
-			    .pWaitDstStageMask    = waitStages,
-			    .commandBufferCount   = 1,
-			    .pCommandBuffers      = &*computeCommandBuffers[frameIndex],
-			    .signalSemaphoreCount = 1,
-			    .pSignalSemaphores    = &*semaphore};
-
+			std::lock_guard<std::mutex> lock(queueSubmitMutex);
 			queue.submit(computeSubmitInfo, nullptr);
 		}
+
+		// Wait for compute to finish before graphics
+		vk::PipelineStageFlags graphicsWaitStages[] = {vk::PipelineStageFlagBits::eVertexInput, vk::PipelineStageFlagBits::eColorAttachmentOutput};
+		std::array<vk::Semaphore, 2> waitSemaphores      = {*timelineSemaphore, *imageAvailableSemaphores[frameIndex]};
+		std::array<uint64_t, 2>      waitSemaphoreValues = {graphicsWaitValue, 0};
+
+		vk::TimelineSemaphoreSubmitInfo graphicsTimelineInfo{
+			.waitSemaphoreValueCount   = static_cast<uint32_t>(waitSemaphoreValues.size()),
+			.pWaitSemaphoreValues      = waitSemaphoreValues.data(),
+			.signalSemaphoreValueCount = 1,
+			.pSignalSemaphoreValues    = &graphicsSignalValue};
+		// Submit graphics work
+		vk::SubmitInfo graphicsSubmitInfo{
+			.pNext                = &graphicsTimelineInfo,
+			.waitSemaphoreCount   = static_cast<uint32_t>(waitSemaphores.size()),
+			.pWaitSemaphores      = waitSemaphores.data(),
+			.pWaitDstStageMask    = graphicsWaitStages,
+			.commandBufferCount   = 1,
+			.pCommandBuffers      = &*graphicsCommandBuffers[frameIndex],
+			.signalSemaphoreCount = 1,
+			.pSignalSemaphores    = &*timelineSemaphore};
+
 		{
-			// Record graphics command buffer
-			recordCommandBuffer(imageIndex);
-
-			// Submit graphics work (waits for compute to finish)
-			vk::PipelineStageFlags          waitStage = vk::PipelineStageFlagBits::eVertexInput;
-			vk::TimelineSemaphoreSubmitInfo graphicsTimelineInfo{
-			    .waitSemaphoreValueCount   = 1,
-			    .pWaitSemaphoreValues      = &graphicsWaitValue,
-			    .signalSemaphoreValueCount = 1,
-			    .pSignalSemaphoreValues    = &graphicsSignalValue};
-
-			vk::SubmitInfo graphicsSubmitInfo{
-			    .pNext                = &graphicsTimelineInfo,
-			    .waitSemaphoreCount   = 1,
-			    .pWaitSemaphores      = &*semaphore,
-			    .pWaitDstStageMask    = &waitStage,
-			    .commandBufferCount   = 1,
-			    .pCommandBuffers      = &*commandBuffers[frameIndex],
-			    .signalSemaphoreCount = 1,
-			    .pSignalSemaphores    = &*semaphore};
-
-			queue.submit(graphicsSubmitInfo, nullptr);
-
-			// Present the image (wait for graphics to finish)
-			vk::SemaphoreWaitInfo waitInfo{
-			    .semaphoreCount = 1,
-			    .pSemaphores    = &*semaphore,
-			    .pValues        = &graphicsSignalValue};
-
-			// Wait for graphics to complete before presenting
-			auto result = device.waitSemaphores(waitInfo, UINT64_MAX);
-			if (result != vk::Result::eSuccess)
-			{
-				throw std::runtime_error("failed to wait for semaphore!");
-			}
-
-			vk::PresentInfoKHR presentInfo{
-			    .waitSemaphoreCount = 0,        // No binary semaphores needed
-			    .pWaitSemaphores    = nullptr,
-			    .swapchainCount     = 1,
-			    .pSwapchains        = &*swapChain,
-			    .pImageIndices      = &imageIndex};
-
-			result = queue.presentKHR(presentInfo);
-			// Due to VULKAN_HPP_HANDLE_ERROR_OUT_OF_DATE_AS_SUCCESS being defined, eErrorOutOfDateKHR can be checked as a result
-			// here and does not need to be caught by an exception.
-			if ((result == vk::Result::eSuboptimalKHR) || (result == vk::Result::eErrorOutOfDateKHR) || framebufferResized)
-			{
-				framebufferResized = false;
-				recreateSwapChain();
-			}
-			else
-			{
-				// There are no other success codes than eSuccess; on any error code, presentKHR already threw an exception.
-				assert(result == vk::Result::eSuccess);
-			}
+			std::lock_guard<std::mutex> lock(queueSubmitMutex);
+			device.resetFences(*inFlightFences[frameIndex]);
+			queue.submit(graphicsSubmitInfo, *inFlightFences[frameIndex]);
 		}
+
+		// Wait for graphics to complete before presenting
+		vk::SemaphoreWaitInfo waitInfo{
+		    .semaphoreCount = 1,
+		    .pSemaphores    = &*timelineSemaphore,
+		    .pValues        = &graphicsSignalValue};
+
+		auto waitResult = device.waitSemaphores(waitInfo, 5000000000);
+		if (waitResult == vk::Result::eTimeout) {
+			device.waitIdle();
+			return;
+		}
+
+		// Present the image
+		vk::PresentInfoKHR presentInfo{
+			.waitSemaphoreCount = 0,
+			.pWaitSemaphores = nullptr,
+			.swapchainCount = 1,
+			.pSwapchains = &*swapChain,
+			.pImageIndices = &imageIndex
+		};
+
+		result = queue.presentKHR(presentInfo);
+
+		if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR || framebufferResized) {
+			framebufferResized = false;
+			recreateSwapChain();
+		} else if (result != vk::Result::eSuccess) {
+			throw std::runtime_error("failed to present swap chain image!");
+		}
+
 		frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
 	}
 

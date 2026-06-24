@@ -43,15 +43,19 @@ struct Particle {
 struct UniformBuffer {
     float deltaTime;
 };
-ConstantBuffer<UniformBuffer> ubo;
 
 struct ParticleSSBO {
     Particle particles;
 };
-StructuredBuffer<ParticleSSBO> particlesIn;
-RWStructuredBuffer<ParticleSSBO> particlesOut;
+struct PushConstants {
+    uint startIndex;
+    uint count;
+};
 
-
+[[vk::binding(0, 0)]] ConstantBuffer<UniformBuffer> ubo;
+[[vk::binding(1, 0)]] RWStructuredBuffer<Particle> particlesIn;
+[[vk::binding(2, 0)]] RWStructuredBuffer<Particle> particlesOut;
+[[vk::push_constant]] PushConstants pushConstants;
 
 [shader("compute")]
 [numthreads(256,1,1)]
@@ -59,15 +63,28 @@ void compMain(uint3 threadId : SV_DispatchThreadID)
 {
     uint index = threadId.x;
 
-    particlesOut[index].particles.position = particlesIn[index].particles.position + particlesIn[index].particles.velocity.xy * ubo.deltaTime;
-    particlesOut[index].particles.velocity = particlesIn[index].particles.velocity;
-
-    // Flip movement at window border
-    if ((particlesOut[index].particles.position.x <= -1.0) || (particlesOut[index].particles.position.x >= 1.0)) {
-        particlesOut[index].particles.velocity.x = -particlesOut[index].particles.velocity.x;
-    }
-    if ((particlesOut[index].particles.position.y <= -1.0) || (particlesOut[index].particles.position.y >= 1.0)) {
-        particlesOut[index].particles.velocity.y = -particlesOut[index].particles.velocity.y;
+    // Only process particles within our assigned range
+    if (index >= pushConstants.count) {
+        return;
     }
 
+    // Adjust index to start from our assigned start index
+    uint globalIndex = pushConstants.startIndex + index;
+
+    // Process the particle
+    Particle particle = particlesIn[globalIndex];
+
+    // Update particle position based on velocity and delta time
+    particle.position += particle.velocity * ubo.deltaTime;
+
+    // Simple boundary check with velocity inversion
+    if (abs(particle.position.x) > 1.0) {
+        particle.velocity.x *= -1.0;
+    }
+    if (abs(particle.position.y) > 1.0) {
+        particle.velocity.y *= -1.0;
+    }
+
+    // Write the updated particle to the output buffer
+    particlesOut[globalIndex] = particle;
 }
